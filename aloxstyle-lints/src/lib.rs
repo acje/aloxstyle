@@ -26,6 +26,8 @@ pub enum RuleId {
     NoNonSafetyComment,
     UnsafeNeedsSafetyMarker,
     Underflow,
+    BoundedTeardown,
+    UnboundedLoop,
 }
 
 impl RuleId {
@@ -36,6 +38,8 @@ impl RuleId {
             RuleId::NoNonSafetyComment => "no_non_safety_comment",
             RuleId::UnsafeNeedsSafetyMarker => "unsafe_needs_safety_marker",
             RuleId::Underflow => "underflow",
+            RuleId::BoundedTeardown => "bounded_teardown",
+            RuleId::UnboundedLoop => "unbounded_loop",
         }
     }
 }
@@ -133,12 +137,20 @@ impl Linter {
 }
 
 fn rules() -> &'static [&'static dyn Rule] {
-    &[&NO_NON_SAFETY_COMMENT, &UNSAFE_NEEDS_SAFETY_MARKER, &UNDERFLOW]
+    &[
+        &NO_NON_SAFETY_COMMENT,
+        &UNSAFE_NEEDS_SAFETY_MARKER,
+        &UNDERFLOW,
+        &BOUNDED_TEARDOWN,
+        &UNBOUNDED_LOOP,
+    ]
 }
 
 const NO_NON_SAFETY_COMMENT: NoNonSafetyComment = NoNonSafetyComment;
 const UNSAFE_NEEDS_SAFETY_MARKER: UnsafeNeedsSafetyMarker = UnsafeNeedsSafetyMarker;
 const UNDERFLOW: Underflow = Underflow;
+const BOUNDED_TEARDOWN: BoundedTeardown = BoundedTeardown;
+const UNBOUNDED_LOOP: UnboundedLoop = UnboundedLoop;
 
 /// The rule that flags plain line and block comments.
 ///
@@ -1003,6 +1015,247 @@ fn char_column(source: &str, byte_offset: usize) -> usize {
         )
 }
 
+/// The rule that flags a teardown that can block or swallow its own failure.
+///
+/// `AloxStyle` § Budget memory across lifecycles keeps `Drop` bounded and
+/// nonblocking, and exposes fallible shutdown and flush operations as explicit
+/// methods returning `Result`. Two concrete deviations are flagged:
+///
+/// - a `Drop` impl calling a potentially-blocking I/O method (`flush`, `write`,
+///   `read`, `send`, `recv`, …), which blocks teardown and hides a flush
+///   failure that `Drop` cannot return as `Result`;
+/// - a method named for teardown (`shutdown`, `flush`, `close`, `stop`,
+///   `drain`) that returns unit `()` rather than a `Result`/report, so a failure
+///   is silently discarded.
+///
+/// The rule is deliberately conservative: it names only the mechanical cases, and
+/// any ambiguity is allowlistable.
+pub struct BoundedTeardown;
+
+impl Rule for BoundedTeardown {
+    fn check(&self, source: &str, ast: &syn::File, path: &Path, findings: &mut Vec<Finding>) {
+        let line_map = LineMap::new(source);
+        let mut visitor = TeardownVisitor {
+            source,
+            path,
+            findings,
+            line_map: &line_map,
+            in_drop_impl: false,
+        };
+        visitor.visit_file(ast);
+    }
+}
+
+const BLOCKING_IO_METHODS: &[&str] = &[
+    "flush", "write", "write_all", "read", "read_exact", "send", "recv", "fsync", "sync_all",
+    "shutdown",
+];
+const TEARDOWN_METHODS: &[&str] = &["shutdown", "flush", "close", "stop", "drain"];
+
+struct TeardownVisitor<'a> {
+    source: &'a str,
+    path: &'a Path,
+    findings: &'a mut Vec<Finding>,
+    line_map: &'a LineMap,
+    in_drop_impl: bool,
+}
+
+impl<'a> TeardownVisitor<'a> {
+    fn check_sig_teardown(&mut self, sig: &syn::Signature) {
+        let name = sig.ident.to_string();
+        if TEARDOWN_METHODS.contains(&name.as_str()) && returns_unit(&sig.output) {
+            let offset = self.byte_offset(sig.ident.span());
+            self.findings.push(unit_teardown_finding(self.path, self.source, offset, &name));
+        }
+    }
+
+    fn byte_offset(&self, span: proc_macro2::Span) -> usize {
+        let lc = span.start();
+        self.line_map.byte_offset(self.source, lc.line, lc.column)
+    }
+}
+
+impl<'a> Visit<'a> for TeardownVisitor<'a> {
+    fn visit_item_impl(&mut self, node: &'a syn::ItemImpl) {
+        let is_drop = node.trait_.as_ref().is_some_and(|(_, path, _)| {
+            path.segments.last().is_some_and(|segment| segment.ident == "Drop")
+        });
+        let was = std::mem::replace(&mut self.in_drop_impl, is_drop);
+        syn::visit::visit_item_impl(self, node);
+        self.in_drop_impl = was;
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'a syn::ExprMethodCall) {
+        if self.in_drop_impl {
+            let name = node.method.to_string();
+            if BLOCKING_IO_METHODS.contains(&name.as_str()) {
+                let offset = self.byte_offset(node.method.span());
+                self.findings
+                    .push(blocking_drop_finding(self.path, self.source, offset, &name));
+            }
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'a syn::ItemFn) {
+        self.check_sig_teardown(&node.sig);
+        syn::visit::visit_item_fn(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'a syn::ImplItemFn) {
+        self.check_sig_teardown(&node.sig);
+        syn::visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'a syn::TraitItemFn) {
+        self.check_sig_teardown(&node.sig);
+        syn::visit::visit_trait_item_fn(self, node);
+    }
+}
+
+fn returns_unit(output: &syn::ReturnType) -> bool {
+    match output {
+        syn::ReturnType::Default => true,
+        syn::ReturnType::Type(_, ty) => is_unit_ty(ty),
+    }
+}
+
+fn is_unit_ty(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Tuple(t) => t.elems.is_empty(),
+        syn::Type::Paren(p) => is_unit_ty(&p.elem),
+        syn::Type::Group(g) => is_unit_ty(&g.elem),
+        _ => false,
+    }
+}
+
+fn blocking_drop_finding(path: &Path, source: &str, offset: usize, name: &str) -> Finding {
+    Finding {
+        severity: Severity::Error,
+        rule_id: RuleId::BoundedTeardown,
+        path: path.to_path_buf(),
+        line: byte_line(source, offset),
+        column: char_column(source, offset),
+        message: format!(
+            "`Drop` calls potentially-blocking I/O `{name}`; keep `Drop` bounded and nonblocking"
+        ),
+    }
+}
+
+fn unit_teardown_finding(path: &Path, source: &str, offset: usize, name: &str) -> Finding {
+    Finding {
+        severity: Severity::Error,
+        rule_id: RuleId::BoundedTeardown,
+        path: path.to_path_buf(),
+        line: byte_line(source, offset),
+        column: char_column(source, offset),
+        message: format!(
+            "teardown method `{name}` returns `()`; expose fallible shutdown/flush as an explicit `Result`/report"
+        ),
+    }
+}
+
+/// The rule that flags a bare `loop {}` with no reachable bound, yield, or
+/// terminator.
+///
+/// `AloxStyle` § Bound execution runs work in bounded increments between
+/// reachable timer and shutdown checks. A bare `loop {}` that neither breaks nor
+/// returns, and whose body names no time/budget/shutdown symbol and calls no
+/// yielding or progressing method, cannot make progress toward a terminator and
+/// so may burn the single scheduling thread. The rule skips any loop that has a
+/// `break`/`return` anywhere, or that names a bound/yield signal in its body, so
+/// it flags only the mechanically-clear non-terminating, non-yielding case.
+///
+/// Only a bare `loop {}` is checked. A `while` loop carries a condition and a
+/// `for` loop is bounded by its iterator, so neither is the unbounded-in-principle
+/// form this rule targets.
+pub struct UnboundedLoop;
+
+impl Rule for UnboundedLoop {
+    fn check(&self, source: &str, ast: &syn::File, path: &Path, findings: &mut Vec<Finding>) {
+        let line_map = LineMap::new(source);
+        let mut visitor = LoopVisitor {
+            source,
+            path,
+            findings,
+            line_map: &line_map,
+        };
+        visitor.visit_file(ast);
+    }
+}
+
+const BOUND_SIGNALS: &[&str] = &[
+    "instant", "duration", "deadline", "timeout", "remaining", "budget", "shutdown", "elapsed",
+    "poll", "read", "write", "recv", "send", "recv_timeout", "sleep", "yield_now", "park", "wait",
+    "try_recv", "accept", "recv_from", "next", "join", "flush", "turn", "step", "advance",
+    "drive",
+];
+
+struct LoopVisitor<'a> {
+    source: &'a str,
+    path: &'a Path,
+    findings: &'a mut Vec<Finding>,
+    line_map: &'a LineMap,
+}
+
+impl<'a> Visit<'a> for LoopVisitor<'a> {
+    fn visit_expr_loop(&mut self, node: &'a syn::ExprLoop) {
+        if self.is_unbounded(node) {
+            let offset = self.offset_of(node.span());
+            self.findings.push(unbounded_loop_finding(self.path, self.source, offset));
+        }
+        syn::visit::visit_expr_loop(self, node);
+    }
+}
+
+impl<'a> LoopVisitor<'a> {
+    fn offset_of(&self, span: proc_macro2::Span) -> usize {
+        let lc = span.start();
+        self.line_map.byte_offset(self.source, lc.line, lc.column)
+    }
+
+    fn end_offset_of(&self, span: proc_macro2::Span) -> usize {
+        let lc = span.end();
+        self.line_map.byte_offset(self.source, lc.line, lc.column)
+    }
+
+    fn is_unbounded(&self, node: &syn::ExprLoop) -> bool {
+        let start = self.offset_of(node.span());
+        let end = self.end_offset_of(node.span()).min(self.source.len());
+        let text = &self.source[start..end];
+        let mut has_terminator = false;
+        let mut signals: Vec<&str> = Vec::new();
+        let mut offset = 0;
+        for token in rustc_lexer::tokenize(text) {
+            let token_start = offset;
+            let token_end = offset + token.len;
+            offset = token_end;
+            if let TokenKind::Ident = token.kind {
+                let name = &text[token_start..token_end];
+                if name == "break" || name == "return" {
+                    has_terminator = true;
+                }
+                signals.push(name);
+            }
+        }
+        if has_terminator {
+            return false;
+        }
+        signals.iter().all(|name| !BOUND_SIGNALS.contains(name))
+    }
+}
+
+fn unbounded_loop_finding(path: &Path, source: &str, offset: usize) -> Finding {
+    Finding {
+        severity: Severity::Error,
+        rule_id: RuleId::UnboundedLoop,
+        path: path.to_path_buf(),
+        line: byte_line(source, offset),
+        column: char_column(source, offset),
+        message: "bare `loop` has no reachable `break`/`return` and names no time, budget, shutdown, or yield signal; bound work in increments between timer and shutdown checks".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Allowlist, CheckOutcome, Finding, Linter, RuleId};
@@ -1525,6 +1778,72 @@ mod tests {
             findings[0].column, 29,
             "comment column is the char column (é is one char), not the byte column"
         );
+    }
+
+    #[test]
+    fn flags_blocking_io_in_drop() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "struct W;\nimpl Drop for W {\n    fn drop(&mut self) {\n        self.flush();\n    }\n}\n";
+        let findings = findings(&linter, source);
+        assert_eq!(findings.len(), 1, "one blocking-I/O-in-Drop finding");
+        assert_eq!(findings[0].rule_id, RuleId::BoundedTeardown, "rule id");
+        assert_eq!(findings[0].line, 4, "the method call line");
+    }
+
+    #[test]
+    fn allows_nonblocking_drop_unregister() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source =
+            "struct S;\nimpl Drop for S {\n    fn drop(&mut self) {\n        signal_hook::low_level::unregister(0);\n    }\n}\n";
+        assert!(findings(&linter, source).is_empty(), "unregister is not blocking I/O");
+    }
+
+    #[test]
+    fn flags_unit_returning_teardown_method() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "impl S {\n    pub fn shutdown(&mut self) {\n    }\n}\n";
+        let findings = findings(&linter, source);
+        assert_eq!(findings.len(), 1, "one unit-returning teardown");
+        assert_eq!(findings[0].rule_id, RuleId::BoundedTeardown, "rule id");
+        assert_eq!(findings[0].line, 2, "the shutdown method line");
+    }
+
+    #[test]
+    fn allows_result_returning_teardown_method() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "impl S {\n    pub fn shutdown(&mut self) -> Result<(), Error> {\n        Ok(())\n    }\n}\n";
+        assert!(findings(&linter, source).is_empty(), "Result-returning teardown is fine");
+    }
+
+    #[test]
+    fn flags_bare_loop_without_bound() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "fn f() {\n    loop {\n        compute();\n    }\n}\n";
+        let findings = findings(&linter, source);
+        assert_eq!(findings.len(), 1, "one unbounded bare loop");
+        assert_eq!(findings[0].rule_id, RuleId::UnboundedLoop, "rule id");
+        assert_eq!(findings[0].line, 2, "the loop line");
+    }
+
+    #[test]
+    fn skips_bare_loop_with_break() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "fn f() {\n    loop {\n        if done() {\n            break;\n        }\n        compute();\n    }\n}\n";
+        assert!(findings(&linter, source).is_empty(), "break terminates the loop");
+    }
+
+    #[test]
+    fn skips_bare_loop_with_shutdown_signal() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "fn f(shutting: &AtomicBool) {\n    loop {\n        if shutting.load(Ordering::Relaxed) {\n            return;\n        }\n        compute();\n    }\n}\n";
+        assert!(findings(&linter, source).is_empty(), "shutdown signal bounds the loop");
+    }
+
+    #[test]
+    fn skips_while_loop() {
+        let linter = Linter::new(PathBuf::from("fx.rs"));
+        let source = "fn f(mut x: u32) {\n    while x > 0 {\n        x -= 1;\n    }\n}\n";
+        assert!(findings(&linter, source).is_empty(), "while loop is not a bare loop");
     }
 }
 
